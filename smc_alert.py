@@ -8,9 +8,11 @@ Aplinkos kintamieji:
   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID  - butini siuntimui (be ju tik isspausdina)
   BALANCE, RISK_PCT, LEVERAGE       - pozicijos dydziui (numatyta 1000, 1, 20)
 """
+import datetime
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -19,6 +21,12 @@ TG = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
 PAIRS = ["ETH_USDT", "BTC_USDT", "SOL_USDT", "XRP_USDT",
          "DOGE_USDT", "ADA_USDT", "LINK_USDT", "AVAX_USDT"]
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
+RAW = {}
+TP_MULTS = (0.5, 0.75, 1.0, 1.5)   # sekami vienu metu; zinutese rodomi 0,5R ir 1R
+MIN_SL = 0.007               # SL ne siauresnis nei 0,7 % kainos
+MAX_SL = 0.012               # platesnis nei 1,2 % SL - ne scalp, signalo nera
+FEE = 0.0011                 # taker abiem pusem, dalis pozicijos vertes
+MAX_AGE = 4 * 3600 * 1000    # signalas uzdaromas po 4 val.
 NAMES = ["4H", "1H", "nuėmimas", "FVG", "OB", "Prem/Disc", "M5"]
 
 
@@ -41,6 +49,7 @@ def fetch(sym, tf):
         j = json.load(r)
     if j.get("code", 0) != 0:
         raise RuntimeError(f"{sym} {tf}: API kodas {j.get('code')} {j.get('message', '')}")
+    RAW[(sym, tf)] = len(j["result"]["data"])
     out = []
     for d in j["result"]["data"]:
         g = lambda a, b: d[a] if a in d else d[b]
@@ -139,11 +148,13 @@ def smc(x):
                  (ob, 1), (disc, 1), (mss, 1)]
         score = sum(w for ok, w in items if ok)
         ref = sx if sweep else (min(z["l"] for z in c[-12:]) if s > 0 else max(z["h"] for z in c[-12:]))
-        d = max(abs(last - ref) + .15 * a, .5 * a)
-        verdict = ("TRADE" if s * b4 > 0 and score >= 7
-                   else "SOFT" if s * b4 > 0 and score >= 6 else "NO")
+        d = max(abs(last - ref) + .15 * a, .5 * a, MIN_SL * last)
+        ok_sl = d <= MAX_SL * last
+        verdict = ("TRADE" if s * b4 > 0 and ok_sl and mss and s * b1 > 0 and score >= 7
+                   else "SOFT" if s * b4 > 0 and ok_sl and mss and score >= 6 else "NO")
+        watch = verdict == "NO" and s * b4 > 0 and ok_sl and score >= 6   # be M5: tik sekam
         m = {"s": s, "score": score, "ok": [ok for ok, _ in items], "d": d,
-             "sl": last - s * d, "tp1": last + s * 2 * d, "verdict": verdict}
+             "sl": last - s * d, "tp1": last + s * d, "verdict": verdict, "watch": watch}
         if best is None or m["score"] > best["score"] or (m["score"] == best["score"] and s * b4 > 0):
             best = m
     return best
@@ -156,6 +167,7 @@ def analyse(sym):
     x = {"c15": k15, "c5": k5, "k1": k1, "k4": k4, "a": a, "last": k15[-1]["c"],
          "sym": sym.replace("_", "/")}
     x["smc"] = smc(x)
+    x["tm"] = [k15[-1]["t"], k5[-1]["t"], k1[-1]["t"], k4[-1]["t"]]
     return x
 
 
@@ -174,7 +186,8 @@ def message(x):
         f"🔔 {x['sym']} {'BUY' if s > 0 else 'SELL'} · {kind} {m['score']}/9",
         f"Įėjimas: {f(x['last'])}",
         f"SL: {f(m['sl'])}",
-        f"TP (2R): {f(m['tp1'])}",
+        f"Dalinis TP (0,5R): {f(x['last'] + s * .5 * m['d'])}",
+        f"TP (1R): {f(m['tp1'])}",
         f"Dydis: {qty:.3f} {base} · marža ~{margin:.2f} · rizika {risk:.2f} USDT",
         checks,
         "Ne finansinis patarimas. Patikrink grafike prieš atidarydamas. Kaina iš Crypto.com spot.",
@@ -200,6 +213,70 @@ def load_state():
         return None
 
 
+def now_ms():
+    return int(float(os.environ.get("NOW_MS") or time.time() * 1000))
+
+
+def tms(t):
+    try:
+        return float(t)
+    except (TypeError, ValueError):
+        return datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp() * 1000
+
+
+def evaluate(sig, x, now):
+    """Tikrina atvira signala pagal 5M zvakes po ivedimo. True, kai visi tikslai nustatyti."""
+    cand = [z for z in x["c5"] if tms(z["t"]) > sig["ms"]]
+    s, e, d, sl = sig["s"], sig["e"], sig["d"], sig["sl"]
+    for k in TP_MULTS:
+        key = str(k)
+        if key in sig["res"]:
+            continue
+        tp = e + s * d * k
+        for z in cand:
+            hit_sl = z["l"] <= sl if s > 0 else z["h"] >= sl
+            hit_tp = z["h"] >= tp if s > 0 else z["l"] <= tp
+            if hit_sl:                     # ta pacia zvake abu -> skaiciuojam SL
+                sig["res"][key] = -1.0
+                break
+            if hit_tp:
+                sig["res"][key] = k
+                break
+    if now - sig["ms"] > MAX_AGE:
+        for k in TP_MULTS:
+            key = str(k)
+            if key not in sig["res"]:
+                sig["res"][key] = max(-1.0, min(k, (x["last"] - e) * s / d))
+    return len(sig["res"]) == len(TP_MULTS)
+
+
+def net(sig, r):
+    return r - FEE * sig["e"] / sig["d"]
+
+
+def result_message(sig, done):
+    kind = "A+" if sig["kind"] == "TRADE" else "B"
+    lines = [f"📊 {sig['sym']} {'BUY' if sig['s'] > 0 else 'SELL'} ({kind}) – rezultatas"]
+    for k in TP_MULTS:
+        r = sig["res"][str(k)]
+        mark = "✅" if r > 0 and r >= k else "❌" if r <= -1 else "➖"
+        lines.append(f"{k:g}R {mark} {r:+.2f}R (po komisinių {net(sig, r):+.2f}R)")
+    lines.append("")
+    lines.append("Suvestinė (po komisinių, vid. R):")
+    for tier, label in (("TRADE", "A+"), ("SOFT", "B"), ("WATCH", "C be M5")):
+        ds = [d for d in done if d["kind"] == tier]
+        if not ds:
+            continue
+        row = []
+        for k in TP_MULTS:
+            rs = [d["res"][str(k)] for d in ds]
+            avg = sum(net(d, d["res"][str(k)]) for d in ds) / len(ds)
+            row.append(f"{k:g}R {sum(1 for r in rs if r > 0)}/{len(ds)} · {avg:+.2f}")
+        lines.append(f"{label} (n={len(ds)}): " + " | ".join(row))
+    lines.append("Kol n<100, rezultatas nepatikimas. Be slippage.")
+    return "\n".join(lines)
+
+
 def main():
     state = load_state()
     results, errors = [], 0
@@ -212,23 +289,64 @@ def main():
     if not results:
         print("Nepavyko gauti nė vienos poros duomenų", file=sys.stderr)
         return 1
+    now = now_ms()
+    prev = set(state.get("active", [])) if state else set()
+    ver_ok = bool(state) and state.get("ver") == 3
+    open_sigs = list(state.get("open", [])) if ver_ok else []
+    done = list(state.get("done", [])) if ver_ok else []
+    by_sym = {x["sym"]: x for x in results}
+
+    # 1) rezultatai atviriems signalams
+    still_open = []
+    for sig in open_sigs:
+        x = by_sym.get(sig["sym"])
+        if x is not None and evaluate(sig, x, now):
+            done.append(sig)
+            if sig["kind"] != "WATCH":
+                send(result_message(sig, done))
+            print("Rezultatas:", sig["sym"], sig["res"])
+        else:
+            still_open.append(sig)
+
+    # 2) nauji signalai
     active_now = {}
     for x in results:
         m = x["smc"]
-        if m["verdict"] != "NO":
-            active_now[f"{x['sym']}|{m['s']}|{m['verdict']}"] = x
-    prev = set(state["active"]) if state else set()
+        v = m["verdict"] if m["verdict"] != "NO" else ("WATCH" if m["watch"] else "NO")
+        if v != "NO":
+            active_now[f"{x['sym']}|{m['s']}|{v}"] = x
     if state is None:
-        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras kas kelias minutes ir parašysiu, kai atsiras setupas.")
+        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Rodau tik setupus su M5 patvirtinimu, o rezultatus sekame ties 0,5R, 0,75R, 1R ir 1,5R.")
     for key, x in active_now.items():
         if key not in prev:
-            send(message(x))
-            print("Išsiųsta:", key)
+            m = x["smc"]
+            kind = key.split("|")[2]
+            if kind != "WATCH":
+                send(message(x))
+                print("Išsiųsta:", key)
+            if not any(o["sym"] == x["sym"] and o["s"] == m["s"] for o in still_open):
+                still_open.append({"sym": x["sym"], "kind": kind, "s": m["s"], "ms": now,
+                                   "e": x["last"], "sl": m["sl"], "d": m["d"], "res": {}})
     with open(STATE_FILE, "w", encoding="utf-8") as fh:
-        json.dump({"active": sorted(active_now)}, fh)
+        json.dump({"ver": 3, "active": sorted(active_now), "open": still_open, "done": done[-300:]}, fh)
+
+    # --- diagnostika ---
+    def iso(t):
+        try:
+            return datetime.datetime.fromtimestamp(float(t) / 1000, datetime.timezone.utc).strftime("%m-%d %H:%M")
+        except (TypeError, ValueError):
+            return str(t)
+    print("UTC dabar:", datetime.datetime.fromtimestamp(now / 1000, datetime.timezone.utc).strftime("%m-%d %H:%M"))
+    for x in results:
+        m = x["smc"]
+        checks = " ".join(("+" if ok else "-") + nm for ok, nm in zip(m["ok"], NAMES))
+        print(f"{x['sym']:10} {'BUY ' if m['s'] > 0 else 'SELL'} {m['score']}/9 {m['verdict']:5} last={x['last']} {checks}")
+    e = results[0]
+    print("Paskutinių žvakių laikas (15m,5m,1h,4h):", [iso(t) for t in e["tm"]])
+    print("Žvakių kiekis iš API:", {tf: RAW.get((e['sym'].replace('/', '_'), tf)) for tf in ("15m", "5m", "1h", "4h")})
     best = max(results, key=lambda z: z["smc"]["score"])
     print(f"Skenuota {len(results)}/{len(PAIRS)}; geriausia {best['sym']} {best['smc']['score']}/9 "
-          f"({best['smc']['verdict']}); aktyvių signalų {len(active_now)}")
+          f"({best['smc']['verdict']}); aktyvių {len(active_now)}; atvirų sekamų {len(still_open)}; uždarytų {len(done)}")
     return 0
 
 
