@@ -25,6 +25,7 @@ RAW = {}
 TP_MULTS = (0.5, 0.75, 1.0, 1.5)   # sekami vienu metu; zinutese rodomi 0,5R ir 1R
 MIN_SL = 0.007               # SL ne siauresnis nei 0,7 % kainos
 MAX_SL = 0.012               # platesnis nei 1,2 % SL - ne scalp, signalo nera
+MIN_SL2 = 0.003              # SIAURAS SL (pagal M5) ne siauresnis nei 0,3 %
 FEE = 0.0011                 # taker abiem pusem, dalis pozicijos vertes
 MAX_AGE = 4 * 3600 * 1000    # signalas uzdaromas po 4 val.
 NAMES = ["4H", "1H", "nuėmimas", "FVG", "OB", "Prem/Disc", "M5"]
@@ -150,11 +151,15 @@ def smc(x):
         ref = sx if sweep else (min(z["l"] for z in c[-12:]) if s > 0 else max(z["h"] for z in c[-12:]))
         d = max(abs(last - ref) + .15 * a, .5 * a, MIN_SL * last)
         ok_sl = d <= MAX_SL * last
+        a5 = sum(z["h"] - z["l"] for z in q[-14:]) / 14                      # siauras SL: pagal paskutines M5
+        ref5 = min(z["l"] for z in q[-6:]) if s > 0 else max(z["h"] for z in q[-6:])
+        d2 = min(d, max(abs(last - ref5) + .25 * a5, MIN_SL2 * last))
         verdict = ("TRADE" if s * b4 > 0 and ok_sl and mss and s * b1 > 0 and score >= 7
                    else "SOFT" if s * b4 > 0 and ok_sl and mss and score >= 6 else "NO")
         watch = verdict == "NO" and s * b4 > 0 and ok_sl and score >= 6   # be M5: tik sekam
         m = {"s": s, "score": score, "ok": [ok for ok, _ in items], "d": d,
-             "sl": last - s * d, "tp1": last + s * d, "verdict": verdict, "watch": watch}
+             "sl": last - s * d, "tp1": last + s * d, "verdict": verdict, "watch": watch,
+             "d2": d2, "sl2": last - s * d2}
         if best is None or m["score"] > best["score"] or (m["score"] == best["score"] and s * b4 > 0):
             best = m
     return best
@@ -175,20 +180,21 @@ def analyse(sym):
 def message(x):
     m, s = x["smc"], x["smc"]["s"]
     kind = "A+" if m["verdict"] == "TRADE" else "B (švelnesnis)"
-    dec = 2 if x["last"] >= 100 else 3 if x["last"] >= 1 else 5
+    last = x["last"]
+    dec = 2 if last >= 100 else 3 if last >= 1 else 5
     f = lambda v: f"{v:.{dec}f}"
+    p = lambda k, dd: f(last + s * k * dd)
     risk = BAL * RISK / 100
-    qty = risk / m["d"]
-    margin = qty * x["last"] / LEV
+    qty, qty2 = risk / m["d"], risk / m["d2"]
     base = x["sym"].split("/")[0]
     checks = " ".join(("✓" if ok else "✗") + nm for ok, nm in zip(m["ok"], NAMES))
     return "\n".join([
         f"🔔 {x['sym']} {'BUY' if s > 0 else 'SELL'} · {kind} {m['score']}/9",
-        f"Įėjimas: {f(x['last'])}",
-        f"SL: {f(m['sl'])}",
-        f"Dalinis TP (0,5R): {f(x['last'] + s * .5 * m['d'])}",
-        f"TP (1R): {f(m['tp1'])}",
-        f"Dydis: {qty:.3f} {base} · marža ~{margin:.2f} · rizika {risk:.2f} USDT",
+        f"Įėjimas: {f(last)}",
+        f"PLATUS: SL {f(m['sl'])} ({m['d'] / last * 100:.2f} %) · 0,5R {p(.5, m['d'])} · 1R {p(1, m['d'])}",
+        f"SIAURAS: SL {f(m['sl2'])} ({m['d2'] / last * 100:.2f} %) · 0,5R {p(.5, m['d2'])} · 1R {p(1, m['d2'])}",
+        f"Dydis (platus / siauras): {qty:.3f} / {qty2:.3f} {base} · rizika {risk:.2f} USDT",
+        f"Marža ~{qty * last / LEV:.2f} / ~{qty2 * last / LEV:.2f}",
         checks,
         "Ne finansinis patarimas. Patikrink grafike prieš atidarydamas. Kaina iš Crypto.com spot.",
     ])
@@ -224,55 +230,97 @@ def tms(t):
         return datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp() * 1000
 
 
-def evaluate(sig, x, now):
-    """Tikrina atvira signala pagal 5M zvakes po ivedimo. True, kai visi tikslai nustatyti."""
-    cand = [z for z in x["c5"] if tms(z["t"]) > sig["ms"]]
-    s, e, d, sl = sig["s"], sig["e"], sig["d"], sig["sl"]
-    for k in TP_MULTS:
-        key = str(k)
-        if key in sig["res"]:
-            continue
-        tp = e + s * d * k
-        for z in cand:
+def managed(sig, d, cand):
+    """Valdymas: ties 0,5R paimam puse, SL i iveduma; likusi puse iki 1R. Grazina (R, etapas)."""
+    e, s = sig["e"], sig["s"]
+    sl = e - s * d
+    stage = 0
+    for z in cand:
+        be = z["l"] <= e if s > 0 else z["h"] >= e
+        if stage == 0:
             hit_sl = z["l"] <= sl if s > 0 else z["h"] >= sl
-            hit_tp = z["h"] >= tp if s > 0 else z["l"] <= tp
-            if hit_sl:                     # ta pacia zvake abu -> skaiciuojam SL
-                sig["res"][key] = -1.0
-                break
-            if hit_tp:
-                sig["res"][key] = k
-                break
-    if now - sig["ms"] > MAX_AGE:
+            half = z["h"] >= e + s * .5 * d if s > 0 else z["l"] <= e + s * .5 * d
+            if hit_sl:
+                return -1.0, 0
+            if half:
+                if be:                      # ta pacia zvake abu -> konservatyviai
+                    return .25, 1
+                stage = 1
+        else:
+            tp = z["h"] >= e + s * d if s > 0 else z["l"] <= e + s * d
+            if be:
+                return .25, 1
+            if tp:
+                return .75, 1
+    return None, stage
+
+
+def evaluate(sig, x, now):
+    """Tikrina atvira signala pagal 5M zvakes po ivedimo (dviem SL variantais). True, kai viskas nustatyta."""
+    cand = [z for z in x["c5"] if tms(z["t"]) > sig["ms"]]
+    s, e = sig["s"], sig["e"]
+    for rk, dk, sk in (("res", "d", "sl"), ("res2", "d2", "sl2")):
+        res = sig.setdefault(rk, {})
+        d, sl = sig[dk], sig[sk]
         for k in TP_MULTS:
             key = str(k)
-            if key not in sig["res"]:
-                sig["res"][key] = max(-1.0, min(k, (x["last"] - e) * s / d))
-    return len(sig["res"]) == len(TP_MULTS)
+            if key in res:
+                continue
+            tp = e + s * d * k
+            for z in cand:
+                hit_sl = z["l"] <= sl if s > 0 else z["h"] >= sl
+                hit_tp = z["h"] >= tp if s > 0 else z["l"] <= tp
+                if hit_sl:                     # ta pacia zvake abu -> skaiciuojam SL
+                    res[key] = -1.0
+                    break
+                if hit_tp:
+                    res[key] = k
+                    break
+        r, stage = managed(sig, d, cand)
+        if r is not None:
+            res["M"] = r
+        if now - sig["ms"] > MAX_AGE:
+            for k in TP_MULTS:
+                key = str(k)
+                if key not in res:
+                    res[key] = max(-1.0, min(k, (x["last"] - e) * s / d))
+            if "M" not in res:
+                u = (x["last"] - e) * s / d
+                res["M"] = .25 + .5 * max(0.0, min(1.0, u)) if stage else max(-1.0, min(.5, u))
+    return all(len(sig[rk]) == len(TP_MULTS) + 1 for rk in ("res", "res2"))
 
 
-def net(sig, r):
-    return r - FEE * sig["e"] / sig["d"]
+def net(sig, r, dk="d"):
+    return r - FEE * sig["e"] / sig[dk]
+
+
+def mark(r, k):
+    return "✅" if r > 0 and r >= k else "❌" if r <= -1 else "➖"
 
 
 def result_message(sig, done):
     kind = "A+" if sig["kind"] == "TRADE" else "B"
-    lines = [f"📊 {sig['sym']} {'BUY' if sig['s'] > 0 else 'SELL'} ({kind}) – rezultatas"]
+    lines = [f"📊 {sig['sym']} {'BUY' if sig['s'] > 0 else 'SELL'} ({kind}) – rezultatas (po komisinių)"]
     for k in TP_MULTS:
-        r = sig["res"][str(k)]
-        mark = "✅" if r > 0 and r >= k else "❌" if r <= -1 else "➖"
-        lines.append(f"{k:g}R {mark} {r:+.2f}R (po komisinių {net(sig, r):+.2f}R)")
+        a, b = sig["res"][str(k)], sig["res2"][str(k)]
+        lines.append(f"{k:g}R  platus {mark(a, k)} {net(sig, a, 'd'):+.2f}R · siauras {mark(b, k)} {net(sig, b, 'd2'):+.2f}R")
+    a, b = sig["res"]["M"], sig["res2"]["M"]
+    lines.append(f"Valdymas (0,5R → SL į įėjimą, likusi pusė iki 1R): platus {net(sig, a, 'd'):+.2f}R · siauras {net(sig, b, 'd2'):+.2f}R")
     lines.append("")
-    lines.append("Suvestinė (po komisinių, vid. R):")
+    lines.append("Suvestinė (laimėta/viso · vid. R po komisinių):")
     for tier, label in (("TRADE", "A+"), ("SOFT", "B"), ("WATCH", "C be M5")):
         ds = [d for d in done if d["kind"] == tier]
         if not ds:
             continue
-        row = []
-        for k in TP_MULTS:
-            rs = [d["res"][str(k)] for d in ds]
-            avg = sum(net(d, d["res"][str(k)]) for d in ds) / len(ds)
-            row.append(f"{k:g}R {sum(1 for r in rs if r > 0)}/{len(ds)} · {avg:+.2f}")
-        lines.append(f"{label} (n={len(ds)}): " + " | ".join(row))
+        for rk, dk, nm in (("res", "d", "platus"), ("res2", "d2", "siauras")):
+            row = []
+            for k in TP_MULTS:
+                rs = [d[rk][str(k)] for d in ds]
+                avg = sum(net(d, d[rk][str(k)], dk) for d in ds) / len(ds)
+                row.append(f"{k:g}R {sum(1 for r in rs if r > 0)}/{len(ds)} {avg:+.2f}")
+            mv = [d[rk]["M"] for d in ds]
+            row.append(f"valdymas {sum(1 for r in mv if r > 0)}/{len(ds)} {sum(net(d, d[rk]['M'], dk) for d in ds) / len(ds):+.2f}")
+            lines.append(f"{label} {nm} (n={len(ds)}): " + " | ".join(row))
     lines.append("Kol n<100, rezultatas nepatikimas. Be slippage.")
     return "\n".join(lines)
 
@@ -291,7 +339,7 @@ def main():
         return 1
     now = now_ms()
     prev = set(state.get("active", [])) if state else set()
-    ver_ok = bool(state) and state.get("ver") == 3
+    ver_ok = bool(state) and state.get("ver") == 5
     open_sigs = list(state.get("open", [])) if ver_ok else []
     done = list(state.get("done", [])) if ver_ok else []
     by_sym = {x["sym"]: x for x in results}
@@ -316,7 +364,7 @@ def main():
         if v != "NO":
             active_now[f"{x['sym']}|{m['s']}|{v}"] = x
     if state is None:
-        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Rodau tik setupus su M5 patvirtinimu, o rezultatus sekame ties 0,5R, 0,75R, 1R ir 1,5R.")
+        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Rodau tik setupus su M5 patvirtinimu, o rezultatus sekame abiem SL variantais (platus ir siauras), ties 0,5R, 0,75R, 1R, 1,5R ir su valdymu (0,5R + SL į įėjimą).")
     for key, x in active_now.items():
         if key not in prev:
             m = x["smc"]
@@ -326,9 +374,10 @@ def main():
                 print("Išsiųsta:", key)
             if not any(o["sym"] == x["sym"] and o["s"] == m["s"] for o in still_open):
                 still_open.append({"sym": x["sym"], "kind": kind, "s": m["s"], "ms": now,
-                                   "e": x["last"], "sl": m["sl"], "d": m["d"], "res": {}})
+                                   "e": x["last"], "sl": m["sl"], "d": m["d"], "sl2": m["sl2"], "d2": m["d2"],
+                                   "res": {}, "res2": {}})
     with open(STATE_FILE, "w", encoding="utf-8") as fh:
-        json.dump({"ver": 3, "active": sorted(active_now), "open": still_open, "done": done[-300:]}, fh)
+        json.dump({"ver": 5, "active": sorted(active_now), "open": still_open, "done": done[-300:]}, fh)
 
     # --- diagnostika ---
     def iso(t):
