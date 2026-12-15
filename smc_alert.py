@@ -19,18 +19,25 @@ import urllib.request
 API = os.environ.get("API_BASE", "https://api.crypto.com/exchange/v1")
 TG = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
 PAIRS = ["ETH_USDT", "BTC_USDT", "SOL_USDT", "XRP_USDT",
-         "DOGE_USDT", "ADA_USDT", "LINK_USDT", "AVAX_USDT"]
+         "DOGE_USDT", "ADA_USDT", "LINK_USDT", "AVAX_USDT",
+         "SUI_USDT", "LTC_USDT", "DOT_USDT", "NEAR_USDT"]   # jei poros birzoje nera - tiesiog praleidžia
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 RAW = {}
 TP_MULTS = (0.5, 0.75, 1.0, 1.5)   # sekami vienu metu; zinutese rodomi 0,5R ir 1R
-MIN_SL = 0.007               # SL ne siauresnis nei 0,7 % kainos
-MAX_SL = 0.012               # platesnis nei 1,2 % SL - ne scalp, signalo nera
-MIN_SL2 = 0.003              # SIAURAS SL (pagal M5) ne siauresnis nei 0,3 %
+MIN_SL = 0.008               # PLATUS SL ne siauresnis nei 0,8 % kainos (buvo 0,7)
+MAX_SL = 0.015               # platesnis nei 1,5 % SL - ne scalp, signalo nera (buvo 1,2)
+MIN_SL2 = 0.005              # SIAURAS SL (pagal M5) ne siauresnis nei 0,5 % (buvo 0,3; komisiniai 0,3 % SL = ~0,37R)
 FEE = 0.0011                 # taker abiem pusem, dalis pozicijos vertes
 MAX_AGE = 4 * 3600 * 1000    # signalas uzdaromas po 4 val.
 SEND_B = True                # True = siusti ir B signalus; False = tik A+ (B tik sekamas)
 SUMMARY_HOUR = 6             # kasdiene ataskaita ~06:00 UTC (08:00 Lietuvos laiku)
+NEUTRAL_4H = True            # B/C leidzia ir kai 4H neutralus, jei 1H sutampa (A+ visada reikalauja 4H)
+MSS_BARS = 18                # M5 pivotas ieskomas per pastarasias N zvakiu (buvo 14)
+MSS_RECENT = 4               # displacement zvake ieskoma per pastarasias N zvakiu (buvo 3)
+MSS_BODY = 0.8               # displacement kūnas >= tiek vidutinio kūno (buvo 1.0)
+COOLDOWN = 90 * 60 * 1000    # ta pati pora+kryptis nesiunciama pakartotinai per 90 min
 NAMES = ["4H", "1H", "nuėmimas", "FVG", "OB", "Prem/Disc", "M5"]
+KIND_RANK = {"WATCH": 0, "SOFT": 1, "TRADE": 2}
 
 
 def num(name, default):
@@ -142,11 +149,11 @@ def smc(x):
                 retr = (last - c[il]["l"]) / (c[ih]["h"] - c[il]["l"])
         disc = .5 <= retr <= 1.5
         pH, pL = piv(q, 1)
-        cand = [i for i in (pH if s > 0 else pL) if i >= len(q) - 14]
+        cand = [i for i in (pH if s > 0 else pL) if i >= len(q) - MSS_BARS]
         pi = cand[-1] if cand else None
         mss = (pi is not None
                and ((ql > q[pi]["h"]) if s > 0 else (ql < q[pi]["l"]))
-               and any(s * (z["c"] - z["o"]) > ab for z in q[-3:]))
+               and any(s * (z["c"] - z["o"]) > MSS_BODY * ab for z in q[-MSS_RECENT:]))
         items = [(s * b4 > 0, 2), (s * b1 > 0, 1), (sweep, 2), (fvg, 1),
                  (ob, 1), (disc, 1), (mss, 1)]
         score = sum(w for ok, w in items if ok)
@@ -156,13 +163,17 @@ def smc(x):
         a5 = sum(z["h"] - z["l"] for z in q[-14:]) / 14                      # siauras SL: pagal paskutines M5
         ref5 = min(z["l"] for z in q[-6:]) if s > 0 else max(z["h"] for z in q[-6:])
         d2 = min(d, max(abs(last - ref5) + .25 * a5, MIN_SL2 * last))
+        # kryptis leidziama: 4H sutampa, arba 4H neutralus ir 1H sutampa
+        trend = s * b4 > 0 or (NEUTRAL_4H and b4 == 0 and s * b1 > 0)
         verdict = ("TRADE" if s * b4 > 0 and ok_sl and mss and s * b1 > 0 and score >= 7
-                   else "SOFT" if s * b4 > 0 and ok_sl and mss and score >= 6 else "NO")
-        watch = verdict == "NO" and s * b4 > 0 and ok_sl and score >= 6   # be M5: tik sekam
+                   else "SOFT" if trend and ok_sl and mss and score >= 6 else "NO")
+        watch = verdict == "NO" and trend and ok_sl and score >= 6   # be M5: tik sekam
+        rank = 3 if verdict == "TRADE" else 2 if verdict == "SOFT" else 1 if watch else 0
         m = {"s": s, "score": score, "ok": [ok for ok, _ in items], "d": d,
              "sl": last - s * d, "tp1": last + s * d, "verdict": verdict, "watch": watch,
-             "d2": d2, "sl2": last - s * d2}
-        if best is None or m["score"] > best["score"] or (m["score"] == best["score"] and s * b4 > 0):
+             "d2": d2, "sl2": last - s * d2, "rank": rank, "al": s * b4 > 0}
+        # renkames kryptį, kuri galėtų duoti signalą (ne tiesiog didesnį balą)
+        if best is None or (m["rank"], m["score"], m["al"]) > (best["rank"], best["score"], best["al"]):
             best = m
     return best
 
@@ -230,6 +241,17 @@ def tms(t):
         return float(t)
     except (TypeError, ValueError):
         return datetime.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp() * 1000
+
+
+def cooling(sym, s, kind, now, pool):
+    """True, jei ta pati pora+kryptis jau gavo tokio ar aukštesnio lygio signalą per COOLDOWN.
+    C (WATCH) niekada neblokuoja; B -> A+ pakėlimas leidžiamas."""
+    need = max(KIND_RANK.get(kind, 0), 1)
+    for o in pool:
+        if (o["sym"] == sym and o["s"] == s and now - o["ms"] < COOLDOWN
+                and KIND_RANK.get(o["kind"], 0) >= need):
+            return True
+    return False
 
 
 def managed(sig, d, cand):
@@ -390,15 +412,20 @@ def main():
             active_now[f"{x['sym']}|{m['s']}|{v}"] = x
     if state is None:
         send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Siunčiu A+ ir B setupus (abu su M5 patvirtinimu), o kasdien ~08:00 atsiųsiu ataskaitą, o po kiekvieno signalo atsiųsiu rezultatą (TP1, TP2 ir valdymas po komisinių).")
+    pool = still_open + done
     for key, x in active_now.items():
         if key not in prev:
             m = x["smc"]
             kind = key.split("|")[2]
+            if cooling(x["sym"], m["s"], kind, now, pool):
+                print("Praleista (cooldown):", key)
+                continue
             if kind == "TRADE" or (kind == "SOFT" and SEND_B):
                 send(message(x))
                 rec["sent"] += 1
                 print("Išsiųsta:", key)
-            if not any(o["sym"] == x["sym"] and o["s"] == m["s"] for o in still_open):
+            # sekame kiekvieną lygį atskirai, kad C -> B pakilimas nepraktų B rezultato
+            if not any(o["sym"] == x["sym"] and o["s"] == m["s"] and o["kind"] == kind for o in still_open):
                 still_open.append({"sym": x["sym"], "kind": kind, "s": m["s"], "ms": now,
                                    "e": x["last"], "sl": m["sl"], "d": m["d"], "sl2": m["sl2"], "d2": m["d2"],
                                    "res": {}, "res2": {}})
