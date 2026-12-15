@@ -28,6 +28,8 @@ MAX_SL = 0.012               # platesnis nei 1,2 % SL - ne scalp, signalo nera
 MIN_SL2 = 0.003              # SIAURAS SL (pagal M5) ne siauresnis nei 0,3 %
 FEE = 0.0011                 # taker abiem pusem, dalis pozicijos vertes
 MAX_AGE = 4 * 3600 * 1000    # signalas uzdaromas po 4 val.
+SEND_B = True                # True = siusti ir B signalus; False = tik A+ (B tik sekamas)
+SUMMARY_HOUR = 6             # kasdiene ataskaita ~06:00 UTC (08:00 Lietuvos laiku)
 NAMES = ["4H", "1H", "nuėmimas", "FVG", "OB", "Prem/Disc", "M5"]
 
 
@@ -180,21 +182,21 @@ def analyse(sym):
 def message(x):
     m, s = x["smc"], x["smc"]["s"]
     kind = "A+" if m["verdict"] == "TRADE" else "B (švelnesnis)"
-    last = x["last"]
+    last, d = x["last"], m["d2"]            # rodomas siauras (scalp) planas
     dec = 2 if last >= 100 else 3 if last >= 1 else 5
     f = lambda v: f"{v:.{dec}f}"
-    p = lambda k, dd: f(last + s * k * dd)
     risk = BAL * RISK / 100
-    qty, qty2 = risk / m["d"], risk / m["d2"]
+    qty = risk / d
     base = x["sym"].split("/")[0]
     checks = " ".join(("✓" if ok else "✗") + nm for ok, nm in zip(m["ok"], NAMES))
+    side = "BUY (LONG)" if s > 0 else "SELL (SHORT)"
     return "\n".join([
-        f"🔔 {x['sym']} {'BUY' if s > 0 else 'SELL'} · {kind} {m['score']}/9",
+        f"🔔 {x['sym']} {side} · {kind} {m['score']}/9",
         f"Įėjimas: {f(last)}",
-        f"PLATUS: SL {f(m['sl'])} ({m['d'] / last * 100:.2f} %) · 0,5R {p(.5, m['d'])} · 1R {p(1, m['d'])}",
-        f"SIAURAS: SL {f(m['sl2'])} ({m['d2'] / last * 100:.2f} %) · 0,5R {p(.5, m['d2'])} · 1R {p(1, m['d2'])}",
-        f"Dydis (platus / siauras): {qty:.3f} / {qty2:.3f} {base} · rizika {risk:.2f} USDT",
-        f"Marža ~{qty * last / LEV:.2f} / ~{qty2 * last / LEV:.2f}",
+        f"SL: {f(last - s * d)} ({d / last * 100:.2f} %)",
+        f"TP1 (0,5R): {f(last + s * .5 * d)}  → paimk pusę, SL į įėjimą",
+        f"TP2 (1R): {f(last + s * d)}",
+        f"Dydis: {qty:.3f} {base} · marža ~{qty * last / LEV:.2f} · rizika {risk:.2f} USDT",
         checks,
         "Ne finansinis patarimas. Patikrink grafike prieš atidarydamas. Kaina iš Crypto.com spot.",
     ])
@@ -300,29 +302,34 @@ def mark(r, k):
 
 def result_message(sig, done):
     kind = "A+" if sig["kind"] == "TRADE" else "B"
-    lines = [f"📊 {sig['sym']} {'BUY' if sig['s'] > 0 else 'SELL'} ({kind}) – rezultatas (po komisinių)"]
-    for k in TP_MULTS:
-        a, b = sig["res"][str(k)], sig["res2"][str(k)]
-        lines.append(f"{k:g}R  platus {mark(a, k)} {net(sig, a, 'd'):+.2f}R · siauras {mark(b, k)} {net(sig, b, 'd2'):+.2f}R")
-    a, b = sig["res"]["M"], sig["res2"]["M"]
-    lines.append(f"Valdymas (0,5R → SL į įėjimą, likusi pusė iki 1R): platus {net(sig, a, 'd'):+.2f}R · siauras {net(sig, b, 'd2'):+.2f}R")
-    lines.append("")
-    lines.append("Suvestinė (laimėta/viso · vid. R po komisinių):")
+    a = sig["res2"]
+    one = lambda r, k: f"{mark(r, k)} {net(sig, r, 'd2'):+.2f}R"
+    lines = [f"📊 {sig['sym']} {'BUY' if sig['s'] > 0 else 'SELL'} ({kind}) – rezultatas (po komisinių)",
+             f"TP1 (0,5R): {one(a['0.5'], 0.5)}",
+             f"TP2 (1R): {one(a['1.0'], 1.0)}",
+             f"Valdymas (pusė ties TP1, SL į įėjimą): {net(sig, a['M'], 'd2'):+.2f}R",
+             ""]
+    lines += summary(done)
+    return "\n".join(lines)
+
+
+def summary(done):
+    lines = ["Suvestinė (laimėta/viso · vid. R po komisinių):"]
     for tier, label in (("TRADE", "A+"), ("SOFT", "B"), ("WATCH", "C be M5")):
         ds = [d for d in done if d["kind"] == tier]
         if not ds:
             continue
-        for rk, dk, nm in (("res", "d", "platus"), ("res2", "d2", "siauras")):
-            row = []
-            for k in TP_MULTS:
-                rs = [d[rk][str(k)] for d in ds]
-                avg = sum(net(d, d[rk][str(k)], dk) for d in ds) / len(ds)
-                row.append(f"{k:g}R {sum(1 for r in rs if r > 0)}/{len(ds)} {avg:+.2f}")
-            mv = [d[rk]["M"] for d in ds]
-            row.append(f"valdymas {sum(1 for r in mv if r > 0)}/{len(ds)} {sum(net(d, d[rk]['M'], dk) for d in ds) / len(ds):+.2f}")
-            lines.append(f"{label} {nm} (n={len(ds)}): " + " | ".join(row))
+        for rk, dk, nm in (("res2", "d2", "siauras SL"), ("res", "d", "platus SL")):
+            def st(key):
+                rs = [d[rk][key] for d in ds]
+                return sum(1 for r in rs if r > 0), sum(net(d, d[rk][key], dk) for d in ds) / len(ds)
+            w1, a1 = st("0.5")
+            w2, a2 = st("1.0")
+            wm, am = st("M")
+            n = len(ds)
+            lines.append(f"{label} {nm} (n={n}): TP1 {w1}/{n} {a1:+.2f} | TP2 {w2}/{n} {a2:+.2f} | valdymas {wm}/{n} {am:+.2f}")
     lines.append("Kol n<100, rezultatas nepatikimas. Be slippage.")
-    return "\n".join(lines)
+    return lines
 
 
 def main():
@@ -344,13 +351,31 @@ def main():
     done = list(state.get("done", [])) if ver_ok else []
     by_sym = {x["sym"]: x for x in results}
 
+    # dienos statistika (kad matytume, ar botas veikia ir kas stabdo signalus)
+    today = datetime.datetime.fromtimestamp(now / 1000, datetime.timezone.utc)
+    day = today.strftime("%Y-%m-%d")
+    rec = state.get("rec") if state else None
+    yday = state.get("yday") if state else None
+    if rec is None or rec.get("day") != day:
+        if rec is not None:
+            yday = rec
+        rec = {"day": day, "runs": 0, "n": 0, "hits": [0] * len(NAMES), "sent": 0, "best": [0, ""]}
+    rec["runs"] += 1
+    for x in results:
+        m = x["smc"]
+        rec["n"] += 1
+        for i, ok in enumerate(m["ok"]):
+            rec["hits"][i] += 1 if ok else 0
+        if m["score"] > rec["best"][0]:
+            rec["best"] = [m["score"], f"{x['sym']} {'BUY' if m['s'] > 0 else 'SELL'}"]
+
     # 1) rezultatai atviriems signalams
     still_open = []
     for sig in open_sigs:
         x = by_sym.get(sig["sym"])
         if x is not None and evaluate(sig, x, now):
             done.append(sig)
-            if sig["kind"] != "WATCH":
+            if sig["kind"] == "TRADE" or (sig["kind"] == "SOFT" and SEND_B):
                 send(result_message(sig, done))
             print("Rezultatas:", sig["sym"], sig["res"])
         else:
@@ -364,20 +389,36 @@ def main():
         if v != "NO":
             active_now[f"{x['sym']}|{m['s']}|{v}"] = x
     if state is None:
-        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Rodau tik setupus su M5 patvirtinimu, o rezultatus sekame abiem SL variantais (platus ir siauras), ties 0,5R, 0,75R, 1R, 1,5R ir su valdymu (0,5R + SL į įėjimą).")
+        send(f"✅ SMC skeneris paleistas. Tikrinu {len(PAIRS)} poras ir parašysiu, kai atsiras setupas. Siunčiu A+ ir B setupus (abu su M5 patvirtinimu), o kasdien ~08:00 atsiųsiu ataskaitą, o po kiekvieno signalo atsiųsiu rezultatą (TP1, TP2 ir valdymas po komisinių).")
     for key, x in active_now.items():
         if key not in prev:
             m = x["smc"]
             kind = key.split("|")[2]
-            if kind != "WATCH":
+            if kind == "TRADE" or (kind == "SOFT" and SEND_B):
                 send(message(x))
+                rec["sent"] += 1
                 print("Išsiųsta:", key)
             if not any(o["sym"] == x["sym"] and o["s"] == m["s"] for o in still_open):
                 still_open.append({"sym": x["sym"], "kind": kind, "s": m["s"], "ms": now,
                                    "e": x["last"], "sl": m["sl"], "d": m["d"], "sl2": m["sl2"], "d2": m["d2"],
                                    "res": {}, "res2": {}})
+    # 3) kasdiene ataskaita (siunciama kiekviena diena, net jei signalu nebuvo)
+    sum_day = state.get("sum_day") if state else None
+    if yday and today.hour >= SUMMARY_HOUR and sum_day != day:
+        n = max(yday["n"], 1)
+        pct = " · ".join(f"{nm} {round(h / n * 100)} %" for nm, h in zip(NAMES, yday["hits"]))
+        txt = (f"📈 Dienos ataskaita ({yday['day']} UTC)\n"
+               f"Paleidimų: {yday['runs']} · išsiųsta signalų: {yday['sent']}\n"
+               f"Geriausia pora: {yday['best'][1] or '–'} {yday['best'][0]}/9\n"
+               f"Kaip dažnai sutapo sąlygos (geriausia puse): {pct}")
+        if done:
+            txt += "\n\n" + "\n".join(summary(done))
+        txt += f"\nAtvirų sekamų signalų: {len(still_open)}"
+        send(txt)
+        sum_day = day
     with open(STATE_FILE, "w", encoding="utf-8") as fh:
-        json.dump({"ver": 5, "active": sorted(active_now), "open": still_open, "done": done[-300:]}, fh)
+        json.dump({"ver": 5, "sum_day": sum_day, "rec": rec, "yday": yday, "active": sorted(active_now),
+                   "open": still_open, "done": done[-300:]}, fh)
 
     # --- diagnostika ---
     def iso(t):
