@@ -77,6 +77,23 @@ def signals(c, btc):
                 grade = "A+" if f["nuemimas"] and f["cisd"] and score >= 7 else "B"
                 yield n, s, grade, f, max(s * (last - r5) * 1.05, 0) / last
 
+def vwap_signals(c, btc):
+    day = pv = vol = 0
+    for n in range(len(c) - 13):
+        t, o, hi, lo, cl, v = c[n]
+        if t // 86_400_000 != day: day, pv, vol = t // 86_400_000, 0, 0
+        pv += (hi + lo + cl) / 3 * v; vol += v
+        if n < 600 or not vol: continue
+        vw, q = pv / vol, c[n-20:n]
+        av = sum(z[5] for z in q) / 20
+        if max(z[2] for z in c[n-11:n+1]) - min(z[3] for z in c[n-11:n+1]) < 0.008 * cl: continue
+        if v <= 1.5 * av: continue
+        h1 = c[n - (t % 3_600_000) // M5 - 1][4]  # paskutinis užsidaręs 1H
+        for s in (1, -1):
+            ext = lo if s > 0 else hi
+            if s * (h1 - vw) > 0 and s * (ext - vw) < 0 < s * (cl - vw):
+                yield n, s, "VWAP", {}, max(s * (cl - ext) * 1.05, 0) / cl
+
 def trade(c, n, s, d, hold):
     e = c[n+1][1]; R = d * e; half = False
     for z in c[n+1:n+1+hold]:
@@ -92,11 +109,21 @@ def stat(a):
     return f"{len(a)} sand., pelningų {100*sum(r>0 for r in a)/len(a):.0f}%, suma {sum(a):+.1f}R, vid. {sum(a)/len(a):+.3f}R"
 
 def main(load):
-    data = {p: load(p) for p in PAIRS}
+    data = {}
+    for p in PAIRS:
+        try:
+            data[p] = load(p)
+            print(p, len(data[p]), "žvakių", flush=True)
+        except Exception as e:
+            print(p, "praleista:", e, flush=True)
     b = resample(data["BTC"], 3_600_000)
     btc = {b[i][0] + 1: bias(b[max(0, i-48):i+1]) for i in range(len(b))}
     split = data["BTC"][int(len(data["BTC"]) * 0.7)][0]
-    sig = {p: list(signals(c, {} if p == "BTC" else btc)) for p, c in data.items()}
+    for title, fn in (("SMC (dabartinė)", signals), ("VWAP + nuėmimas", vwap_signals)):
+        print("\n=====", title, "=====")
+        report(data, split, {p: list(fn(c, {} if p == "BTC" else btc)) for p, c in data.items()})
+
+def report(data, split, sig):
     best = []
     for lo, hi in ((0.0035, 0.006), (0.004, 0.009), (0.005, 0.012)):
         for hold in (6, 12):
@@ -113,8 +140,8 @@ def main(load):
     _, name, rows = max(best, key=lambda x: x[0])
     test = [x for x in rows if not x[0]]
     print("\nGeriausias:", name, "\nPATIKRA (nenaudoti duomenys):", stat([x[3] for x in test]))
-    for g in ("A+", "B"): print(" ", g, stat([x[3] for x in test if x[1] == g]))
-    for k in ("nuemimas", "cisd", "trendas15m", "h1", "apimtis"):
+    for g in sorted({x[1] for x in test}): print(" ", g, stat([x[3] for x in test if x[1] == g]))
+    for k in (test[0][2] if test else ()):
         print(f"  {k}: yra -> {stat([x[3] for x in test if x[2][k]])} | nėra -> {stat([x[3] for x in test if not x[2][k]])}")
 
 def fake(_):
