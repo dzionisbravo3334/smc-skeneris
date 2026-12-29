@@ -1,4 +1,4 @@
-"""Donchian 4H + 3 ATR trailing su BTC 1D EMA100 filtru. 4 metai, su kaštais."""
+"""Daugiau signalų ir atsparumo testas: Donchian 4H + BTC 1D EMA filtras. 4 metai, su kaštais."""
 import json
 import time
 import urllib.parse
@@ -76,80 +76,100 @@ def i_4h(z):
     return [tuple(a[:5]) for a in g.values() if a[5] == 4]
 
 
-def btc_rezimas(z4):
-    """{diena: +1 / -1} pagal ankstesnės (užsidariusios) dienos BTC kainą ir EMA100."""
+NAUJOS = [p + "_USDT" for p in
+          "BNB LTC DOT BCH TRX NEAR ATOM UNI APT ARB OP SUI".split()]
+# vardas: (pramušimo dienos, EMA, ATR daugiklis, visos 20 porų)
+VARIANTAI = {
+    "BAZINIS 20 d., 8 poros": (20, 100, 3.0, False),
+    "15 d., 8 poros": (15, 100, 3.0, False),
+    "10 d., 8 poros": (10, 100, 3.0, False),
+    "20 d., 20 porų": (20, 100, 3.0, True),
+    "15 d., 20 porų": (15, 100, 3.0, True),
+    "10 d., 20 porų": (10, 100, 3.0, True),
+    "30 d., 8 poros": (30, 100, 3.0, False),
+    "EMA 50": (20, 50, 3.0, False),
+    "EMA 150": (20, 150, 3.0, False),
+    "2.5 ATR": (20, 100, 2.5, False),
+    "3.5 ATR": (20, 100, 3.5, False),
+}
+
+
+def btc_rezimas(z4, n_ema):
     dienos = {}
     for t, o, h, l, c in z4:
         dienos[t // 86_400_000] = c
     rez, ema = {}, None
     for n, (d, c) in enumerate(sorted(dienos.items())):
-        ema = c if ema is None else ema + (c - ema) * 2 / 101
+        ema = c if ema is None else ema + (c - ema) * 2 / (n_ema + 1)
         if n >= 100:
             rez[d + 1] = 1 if c > ema else -1
     return rez
 
 
-def sandoris_3atr(z, atr, i, d):
-    iejimas, R = z[i][4], 3 * atr[i]
+def sandoris_atr(z, atr, i, d, k):
+    iejimas, R = z[i][4], k * atr[i]
     stop = iejimas - d * R
     for j in range(i + 1, len(z)):
         _, o, h, l, c = z[j]
         if (l <= stop) if d == 1 else (h >= stop):
             kaina = min(o, stop) if d == 1 else max(o, stop)
             break
-        naujas = c - d * 3 * atr[j]
+        naujas = c - d * k * atr[j]
         stop = max(stop, naujas) if d == 1 else min(stop, naujas)
     else:
         j, kaina = len(z) - 1, z[-1][4]
     return j, (d * (kaina - iejimas) - KASTAI * (iejimas + kaina)) / R
 
 
-def santrauka(x):
-    n = len(x)
-    if n < 2:
-        return f"{n} sand."
-    v = sum(x) / n
-    paklaida = 2 * (sum((a - v) ** 2 for a in x) / (n - 1) / n) ** 0.5
-    return (f"{n} sand. | vid. {v:+.3f} R (±{paklaida:.3f}) | iš viso {sum(x):+.1f} R | "
-            f"pelningų {100 * sum(a > 0 for a in x) / n:.0f}%")
-
-
-VARIANTAI = {  # leidžiamos kryptys pagal režimą (None = be filtro)
-    "Tik LONG be filtro": None,
-    "Tik LONG virš BTC EMA100": {1: (1,), -1: ()},
-    "LONG virš, SHORT žemiau BTC EMA100": {1: (1,), -1: (-1,)},
-}
-
-
 def main():
     dabar = time.time() * 1000
     metai = 365 * 86_400_000
     ribos = [dabar - 4 * metai, dabar - 2 * metai, dabar - metai]
-    btc = btc_rezimas(i_4h(atsisiusti("BTC_USDT")))
-    rez = {v: ([], [], []) for v in VARIANTAI}
-    for pora in POROS:
-        z = i_4h(atsisiusti(pora))
-        print(pora, len(z), "4H žvakių", flush=True)
-        if len(z) < 500:
+    duomenys = {}
+    for pora in POROS + NAUJOS:
+        try:
+            z = i_4h(atsisiusti(pora))
+        except Exception as e:
+            print(pora, "praleista:", type(e).__name__)
             continue
-        atr = rodikliai(z)[4]
-        for vardas, filtras in VARIANTAI.items():
+        print(pora, len(z), flush=True)
+        if len(z) >= 500:
+            duomenys[pora] = (z, rodikliai(z)[4])
+    for vardas, (dienos, n_ema, k, visos) in VARIANTAI.items():
+        btc = btc_rezimas(duomenys["BTC_USDT"][0], n_ema)
+        visi = []  # (uždarymo laikas, įėjimo laikas, R)
+        N = dienos * 6
+        for pora, (z, atr) in duomenys.items():
+            if not visos and pora not in POROS:
+                continue
             laisva = 0
             for i in range(200, len(z) - 1):
                 if i < laisva or z[i][0] < ribos[0]:
                     continue
-                lang, c = z[i - 120:i], z[i][4]
-                d = 1 if c > max(a[2] for a in lang) else -1 if c < min(a[3] for a in lang) else 0
-                leidzia = (1,) if filtras is None else filtras.get(btc.get(z[i][0] // 86_400_000), ())
-                if d not in leidzia:
+                d = btc.get(z[i][0] // 86_400_000, 0)
+                c, lang = z[i][4], z[i - N:i]
+                if not ((d == 1 and c > max(a[2] for a in lang)) or
+                        (d == -1 and c < min(a[3] for a in lang))):
                     continue
-                laisva, r = sandoris_3atr(z, atr, i, d)
-                rez[vardas][sum(z[i][0] >= x for x in ribos) - 1].append(r)
-    for vardas, p in rez.items():
-        ok = all(x and sum(x) > 0 for x in p)
-        print(f"\n{vardas}: {'VISI PERIODAI PLIUSE' if ok else 'NEIŠLAIKĖ'}")
-        for pav, x in zip(("SENI 2 metai", "1 pusė      ", "2 pusė      "), p):
-            print(f"  {pav}: {santrauka(x)}")
+                laisva, r = sandoris_atr(z, atr, i, d, k)
+                visi.append((z[laisva][0], z[i][0], r))
+        visi.sort()
+        suma = virsune = kritimas = 0.0
+        serija = ilgiausia = 0
+        per = ([], [], [])
+        for _, t, r in visi:
+            suma += r
+            virsune = max(virsune, suma)
+            kritimas = max(kritimas, virsune - suma)
+            serija = serija + 1 if r <= 0 else 0
+            ilgiausia = max(ilgiausia, serija)
+            per[sum(t >= x for x in ribos) - 1].append(r)
+        ok = all(x and sum(x) > 0 for x in per)
+        vid = [sum(x) / len(x) if x else 0 for x in per]
+        print(f"\n{vardas}: {'PLIUSE' if ok else 'NEIŠLAIKĖ'}")
+        print(f"  R: seni {vid[0]:+.3f} | 1p {vid[1]:+.3f} | 2p {vid[2]:+.3f}")
+        print(f"  {len(visi)} sand. ({len(visi) / 208:.1f}/sav.) | iš viso {suma:+.0f} R")
+        print(f"  nuosmukis {kritimas:.0f} R | nuostolių iš eilės {ilgiausia}")
 
 
 if __name__ == "__main__":
