@@ -1,4 +1,4 @@
-"""Daugiau signalų ir atsparumo testas: Donchian 4H + BTC 1D EMA filtras. 4 metai, su kaštais."""
+"""Mažesnių laikotarpių testas (8 poros): Donchian 4H + BTC 1D EMA filtras. 4 metai, su kaštais."""
 import json
 import time
 import urllib.parse
@@ -76,22 +76,27 @@ def i_4h(z):
     return [tuple(a[:5]) for a in g.values() if a[5] == 4]
 
 
-NAUJOS = [p + "_USDT" for p in
-          "BNB LTC DOT BCH TRX NEAR ATOM UNI APT ARB OP SUI".split()]
-# vardas: (pramušimo dienos, EMA, ATR daugiklis, visos 20 porų)
+# vardas: (žvakės valandos, pramušimo dienos, ATR daugiklis)
 VARIANTAI = {
-    "BAZINIS 20 d., 8 poros": (20, 100, 3.0, False),
-    "15 d., 8 poros": (15, 100, 3.0, False),
-    "10 d., 8 poros": (10, 100, 3.0, False),
-    "20 d., 20 porų": (20, 100, 3.0, True),
-    "15 d., 20 porų": (15, 100, 3.0, True),
-    "10 d., 20 porų": (10, 100, 3.0, True),
-    "30 d., 8 poros": (30, 100, 3.0, False),
-    "EMA 50": (20, 50, 3.0, False),
-    "EMA 150": (20, 150, 3.0, False),
-    "2.5 ATR": (20, 100, 2.5, False),
-    "3.5 ATR": (20, 100, 3.5, False),
+    "4H, 15 d. (palyginimui)": (4, 15, 3.0),
+    "2H, 15 d.": (2, 15, 3.0),
+    "2H, 7 d.": (2, 7, 3.0),
+    "1H, 15 d.": (1, 15, 3.0),
+    "1H, 5 d.": (1, 5, 3.0),
+    "1H, 15 d., platus 6 ATR": (1, 15, 6.0),
 }
+
+
+def sujungti(z, val):
+    ms, g = val * 3_600_000, {}
+    for t, o, h, l, c in z:
+        k = t - t % ms
+        if k not in g:
+            g[k] = [k, o, h, l, c, 1]
+        else:
+            a = g[k]
+            a[2], a[3], a[4], a[5] = max(a[2], h), min(a[3], l), c, a[5] + 1
+    return [tuple(a[:5]) for a in g.values() if a[5] == val]
 
 
 def btc_rezimas(z4, n_ema):
@@ -125,25 +130,19 @@ def main():
     dabar = time.time() * 1000
     metai = 365 * 86_400_000
     ribos = [dabar - 4 * metai, dabar - 2 * metai, dabar - metai]
-    duomenys = {}
-    for pora in POROS + NAUJOS:
-        try:
-            z = i_4h(atsisiusti(pora))
-        except Exception as e:
-            print(pora, "praleista:", type(e).__name__)
-            continue
-        print(pora, len(z), flush=True)
-        if len(z) >= 500:
-            duomenys[pora] = (z, rodikliai(z)[4])
-    for vardas, (dienos, n_ema, k, visos) in VARIANTAI.items():
-        btc = btc_rezimas(duomenys["BTC_USDT"][0], n_ema)
+    valandines = {}
+    for pora in POROS:
+        valandines[pora] = atsisiusti(pora)
+        print(pora, len(valandines[pora]), flush=True)
+    btc = btc_rezimas(valandines["BTC_USDT"], 100)
+    for vardas, (val, dienos, k) in VARIANTAI.items():
         visi = []  # (uždarymo laikas, įėjimo laikas, R)
-        N = dienos * 6
-        for pora, (z, atr) in duomenys.items():
-            if not visos and pora not in POROS:
-                continue
+        N = dienos * 24 // val
+        for pora, z1 in valandines.items():
+            z = sujungti(z1, val)
+            atr = rodikliai(z)[4]
             laisva = 0
-            for i in range(200, len(z) - 1):
+            for i in range(max(200, N), len(z) - 1):
                 if i < laisva or z[i][0] < ribos[0]:
                     continue
                 d = btc.get(z[i][0] // 86_400_000, 0)
