@@ -1,6 +1,4 @@
-"""3 įėjimai (su ADX>25) x 2 išėjimai. Crypto.com, 1H, 2 metai, su kaštais.
-Supaprastintos TradingView indikatorių logikos. Papildomų bibliotekų nereikia.
-"""
+"""Retos taisyklės: Donchian ir UT Bot su ATR filtru. Crypto.com, 2 metai, su kaštais."""
 import json
 import time
 import urllib.parse
@@ -66,22 +64,6 @@ def rodikliai(z):
     return h, l, c, tr, atr, rma(dx, 14)
 
 
-def supertrend(h, l, c, atr):
-    d, up, dn, out = 1, 0, float("inf"), []
-    for i in range(len(c)):
-        vid = (h[i] + l[i]) / 2
-        a, b = vid - 3 * atr[i], vid + 3 * atr[i]
-        a = max(a, up) if i and c[i - 1] > up else a
-        b = min(b, dn) if i and c[i - 1] < dn else b
-        if c[i] > dn:
-            d = 1
-        elif c[i] < up:
-            d = -1
-        up, dn = a, b
-        out.append(d)
-    return out
-
-
 def ut_stop(c, atr):
     s, out = c[0], []
     for i, x in enumerate(c):
@@ -94,40 +76,6 @@ def ut_stop(c, atr):
             s = x - k if x > s else x + k
         out.append(s)
     return out
-
-
-def signalai(z):
-    """-> {pavadinimas: [+1 / -1 / 0]}, atr"""
-    h, l, c, tr, atr, adx = rodikliai(z)
-    n = len(c)
-    hull = wma([2 * a - b for a, b in zip(wma(c, 27), wma(c, 55))], 7)
-    st = supertrend(h, l, c, atr)
-    ut = ut_stop(c, atr)
-    bukle = [0] * n
-    for i in range(1, n):
-        if st[i] == 1 and hull[i] > hull[i - 1]:
-            bukle[i] = 1
-        elif st[i] == -1 and hull[i] < hull[i - 1]:
-            bukle[i] = -1
-    susp, vid = [False] * n, [0.0] * n
-    for i in range(19, n):
-        w = c[i - 19:i + 1]
-        vid[i] = sum(w) / 20
-        std = (sum((x - vid[i]) ** 2 for x in w) / 20) ** 0.5
-        susp[i] = 2 * std < 1.5 * sum(tr[i - 19:i + 1]) / 20
-    s = {"Hull + SuperTrend": [0] * n, "Squeeze": [0] * n, "UT Bot": [0] * n}
-    for i in range(20, n):
-        if adx[i] <= 25:
-            continue
-        if bukle[i] != bukle[i - 1]:
-            s["Hull + SuperTrend"][i] = bukle[i]
-        if susp[i - 1] and not susp[i]:
-            s["Squeeze"][i] = 1 if c[i] > vid[i] else -1
-        if c[i] > ut[i] and c[i - 1] <= ut[i - 1]:
-            s["UT Bot"][i] = 1
-        elif c[i] < ut[i] and c[i - 1] >= ut[i - 1]:
-            s["UT Bot"][i] = -1
-    return s, atr
 
 
 def sandoris(z, atr, i, d, kopecios):
@@ -161,38 +109,95 @@ def sandoris(z, atr, i, d, kopecios):
     return None
 
 
+def i_4h(z):
+    g = {}
+    for t, o, h, l, c in z:
+        k = t - t % 14_400_000
+        if k not in g:
+            g[k] = [k, o, h, l, c, 1]
+        else:
+            a = g[k]
+            a[2], a[3], a[4], a[5] = max(a[2], h), min(a[3], l), c, a[5] + 1
+    return [tuple(a[:5]) for a in g.values() if a[5] == 4]
+
+
+def donchian(z, atr, i, kanalas):
+    """LONG. kanalas=True: išėjimas ties 60 žvakių minimumu, kitaip 3 ATR trailing."""
+    iejimas, R = z[i][4], 3 * atr[i]
+    stop = iejimas - R
+    for j in range(i + 1, len(z)):
+        _, o, h, l, c = z[j]
+        if kanalas:
+            stop = min(a[3] for a in z[j - 60:j])
+        if l <= stop:
+            kaina = min(o, stop)
+            break
+        stop = max(stop, c - 3 * atr[j])
+    else:
+        j, kaina = len(z) - 1, z[-1][4]  # neužsidaręs: vertinama paskutine kaina
+    return j, (kaina - iejimas - KASTAI * (iejimas + kaina)) / R
+
+
+def ut_signalai(z, para):
+    """UT Bot + ADX>25 + ATR >= 1.5 x 14 dienų vidurkio. para = žvakių per parą."""
+    h, l, c, tr, atr, adx = rodikliai(z)
+    ut, lang, sig = ut_stop(c, atr), 14 * para, [0] * len(z)
+    for i in range(lang, len(z)):
+        if adx[i] <= 25 or atr[i] < 1.5 * sum(atr[i - lang:i]) / lang:
+            continue
+        if c[i] > ut[i] and c[i - 1] <= ut[i - 1]:
+            sig[i] = 1
+        elif c[i] < ut[i] and c[i - 1] >= ut[i - 1]:
+            sig[i] = -1
+    return sig, atr
+
+
 def santrauka(x):
-    if not x:
-        return "0 sandorių"
-    return (f"{len(x)} sand. | vid. {sum(x) / len(x):+.3f} R | "
-            f"pelningų {100 * sum(a > 0 for a in x) / len(x):.0f}%")
+    n = len(x)
+    if n < 2:
+        return f"{n} sand."
+    v = sum(x) / n
+    paklaida = 2 * (sum((a - v) ** 2 for a in x) / (n - 1) / n) ** 0.5
+    return (f"{n} sand. ({n / 52:.1f} per sav.) | vid. {v:+.3f} R (±{paklaida:.3f}) | "
+            f"pelningų {100 * sum(a > 0 for a in x) / n:.0f}%")
 
 
 def main():
     vidurys = (time.time() - DIENOS / 2 * 86400) * 1000
     rez = {}
+
+    def vykdyti(vardas, z, nuo, signalas, sandorio_f):
+        pusės = rez.setdefault(vardas, ([], []))
+        laisva = 0
+        for i in range(nuo, len(z) - 1):
+            if i < laisva or not signalas(i):
+                continue
+            t = sandorio_f(i)
+            if t is None:
+                break
+            laisva = t[0]
+            pusės[z[i][0] >= vidurys].append(t[1])
+
     for pora in POROS:
-        z = atsisiusti(pora)
-        print(pora, len(z), "žvakių", flush=True)
-        if len(z) < 500:
+        z1 = atsisiusti(pora)
+        print(pora, len(z1), "žvakių", flush=True)
+        z4 = i_4h(z1)
+        if len(z4) < 500:
             continue
-        s, atr = signalai(z)
-        for vardas, sig in s.items():
-            for kop in (True, False):
-                pusės = rez.setdefault((vardas, kop), ([], []))
-                laisva = 0
-                for i in range(200, len(z)):
-                    if not sig[i] or i < laisva:
-                        continue
-                    t = sandoris(z, atr, i, sig[i], kop)
-                    if t is None:
-                        break
-                    laisva = t[0]
-                    pusės[z[i][0] >= vidurys].append(t[1])
-    for (vardas, kop), p in rez.items():
+        atr4 = rodikliai(z4)[4]
+        virs = lambda i: z4[i][4] > max(a[2] for a in z4[i - 120:i])
+        for vardas, kanalas in (("Donchian 4H / 10 d. minimumas", True),
+                                ("Donchian 4H / 3 ATR trailing", False)):
+            vykdyti(vardas, z4, 200, virs, lambda i: donchian(z4, atr4, i, kanalas))
+        for vardas, z, para in (("Retas UT Bot 4H / kopėčios", z4, 6),
+                                ("Retas UT Bot 1H / kopėčios", z1, 24)):
+            sig, atr = ut_signalai(z, para)
+            vykdyti(vardas, z, 14 * para, lambda i: sig[i],
+                    lambda i: sandoris(z, atr, i, sig[i], True))
+    print("\nSandorių skaičius: visos poros kartu, per vieną iš dviejų metų.")
+    for vardas, p in rez.items():
         ok = all(x and sum(x) > 0 for x in p)
-        print(f"\n{vardas} / {'kopėčios' if kop else 'vienas TP 2R'}: "
-              f"{'IŠLAIKĖ' if ok else 'NEIŠLAIKĖ'}")
+        print(f"\n{vardas}: {'ABI PUSĖS PLIUSE' if ok else 'NEIŠLAIKĖ'}")
         print("  1 pusė:", santrauka(p[0]))
         print("  2 pusė:", santrauka(p[1]))
 
