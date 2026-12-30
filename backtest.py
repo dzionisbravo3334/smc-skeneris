@@ -1,4 +1,4 @@
-"""Donchian 15m-2H (2 metai) ir 4H SuperTrend + 1H Bollinger (4 metai). Su kaštais."""
+"""Daugiau signalų: atšokimai, piramidavimas, daugiau porų. 30m ir 2H, 4 metai."""
 import json
 import time
 import urllib.parse
@@ -154,83 +154,88 @@ def ataskaita(vardas, visi, ribos, pavadinimai):
     print(f"  {len(visi)} sand. ({sav:.1f}/sav.) | iš viso {suma:+.0f} R | nuosmukis {kritimas:.0f} R")
 
 
-def donchian_testas(btc):
-    variantai = {"15m, 5 d.": (15, 5), "15m, 15 d.": (15, 15), "30m, 5 d.": (30, 5),
-                 "30m, 15 d.": (30, 15), "1H, 15 d.": (60, 15), "2H, 15 d.": (120, 15)}
-    rez = {v: [] for v in variantai}
-    nuo = DABAR - 2 * METAI
-    for pora in POROS:
-        z15 = atsisiusti(pora, "15m", 730 + 40)
-        print(pora, "15m:", len(z15), flush=True)
-        for vardas, (minutes, dienos) in variantai.items():
-            z = sujungti(z15, minutes, 15)
-            atr = rodikliai(z)[0]
-            laisva = 0
-            for i, (v, a) in enumerate(kanalas(z, dienos * 1440 // minutes)):
-                if v is None or i < laisva or i >= len(z) - 1 or z[i][0] < nuo:
-                    continue
-                d = btc.get(z[i][0] // 86_400_000, 0)
-                if (d == 1 and z[i][4] > v) or (d == -1 and z[i][4] < a):
-                    laisva, r = sandoris(z, atr, i, d, 3, trail=3)
-                    rez[vardas].append((z[laisva][0], z[i][0], r))
-    print("\n===== Donchian, 2 metai =====")
-    for vardas, visi in rez.items():
-        ataskaita(vardas, visi, [nuo, DABAR - METAI], ["1p", "2p"])
+PAPILDOMOS = [p + "_USDT" for p in "SUI LTC NEAR APT BCH DOT".split()]
+RIBOS = [DABAR - 4 * METAI, DABAR - 2 * METAI, DABAR - METAI]
 
 
-def bollinger_testas(valandines):
-    ribos = [DABAR - 4 * METAI, DABAR - 2 * METAI, DABAR - METAI]
-    rez = {"TP = priešinga juosta": [], "3 ATR trailing": []}
-    for pora, z in valandines.items():
-        z4 = sujungti(z, 240, 60)
-        atr4, _, adx4 = rodikliai(z4)
-        st = supertrend(z4, atr4)
-        # raktas = momentas, kai 4H žvakė užsidaro
-        trendas = {a[0] + 14_400_000: st[k] for k, a in enumerate(z4) if adx4[k] > 25 and k > 50}
-        uzdarymai = {a[0] + 14_400_000 for a in z4}
-        atr = rodikliai(z)[1]
-        virs, apac = [0.0] * len(z), [0.0] * len(z)
-        for i in range(19, len(z)):
-            w = [a[4] for a in z[i - 19:i + 1]]
-            vid = sum(w) / 20
-            std = (sum((x - vid) ** 2 for x in w) / 20) ** 0.5
-            virs[i], apac[i] = vid + 2 * std, vid - 2 * std
-        d4, signalai = 0, []
-        for i in range(len(z)):
-            pabaiga = z[i][0] + 3_600_000
-            if pabaiga in uzdarymai:
-                d4 = trendas.get(pabaiga, 0)
-            o, h, l, c = z[i][1:]
-            if i < 200 or z[i][0] < ribos[0]:
-                continue
-            p = z[i - 1]
-            if d4 == 1 and p[3] <= apac[i - 1] and c > o:
-                signalai.append((i, 1))
-            elif d4 == -1 and p[2] >= virs[i - 1] and c < o:
-                signalai.append((i, -1))
-        for vardas in rez:
-            laisva = 0
-            for i, d in signalai:
-                if i < laisva or i >= len(z) - 1:
-                    continue
-                if vardas.startswith("TP"):
-                    j, r = sandoris(z, atr, i, d, 2.5, tp=virs if d == 1 else apac)
-                else:
-                    j, r = sandoris(z, atr, i, d, 2.5, trail=3)
-                laisva = j
-                rez[vardas].append((z[j][0], z[i][0], r))
-    print("\n===== 4H SuperTrend + 1H Bollinger, 4 metai =====")
-    for vardas, visi in rez.items():
-        ataskaita(vardas, visi, ribos, ["seni", "1p", "2p"])
+def poros_signalai(z, btc, n, para, atr):
+    """-> {tipas: [(uždarymo laikas, įėjimo laikas, R)]}. para = žvakių per parą."""
+    rez = {"bazinis": [], "atsokimas": [], "piramide": []}
+    laisva = {k: 0 for k in rez}
+    ema, lygis, kryptis = z[0][4], None, 0
+    trumpas = list(kanalas(z, 2 * para))
+
+    def atidaryti(tipas, i, d):
+        j, r = sandoris(z, atr, i, d, 3, trail=3)
+        laisva[tipas] = j
+        rez[tipas].append((z[j][0], z[i][0], r))
+        return j
+
+    bazinis = None  # (įėjimo i, pabaigos j, kryptis, ar pasiekė +1.5R)
+    pasiekta = False
+    for i, (v, a) in enumerate(kanalas(z, n)):
+        t, o, h, l, c = z[i]
+        ema += (c - ema) * 2 / 21
+        if bazinis and i <= bazinis[1]:
+            bi, _, bd = bazinis
+            geriausia = bd * ((h if bd == 1 else l) - z[bi][4])
+            pasiekta = pasiekta or (i > bi and geriausia >= 1.5 * 3 * atr[bi])
+        if v is None or i >= len(z) - 1 or t < RIBOS[0]:
+            continue
+        d = btc.get(t // 86_400_000, 0)
+        pramusimas = 1 if d == 1 and c > v else -1 if d == -1 and c < a else 0
+        if pramusimas and pramusimas != kryptis:
+            lygis, kryptis = (v if pramusimas == 1 else a), pramusimas
+        if kryptis and (d != kryptis or kryptis * (c - lygis) < 0):
+            kryptis = 0  # kaina grįžo į kanalą
+        if pramusimas and i >= laisva["bazinis"]:
+            bazinis, pasiekta = (i, atidaryti("bazinis", i, pramusimas), pramusimas), False
+            continue
+        # atšokimas nuo EMA20 jau patvirtintame trende
+        if (kryptis and not pramusimas and i >= laisva["atsokimas"]
+                and (l <= ema if kryptis == 1 else h >= ema)
+                and kryptis * (c - ema) > 0 and kryptis * (c - o) > 0):
+            atidaryti("atsokimas", i, kryptis)
+        # vienas papildymas, kai pirmas sandoris jau +1.5R
+        if bazinis and pasiekta and i < bazinis[1] and laisva["piramide"] <= bazinis[0]:
+            bd = bazinis[2]
+            dv, da = trumpas[i]
+            if (c > dv if bd == 1 else c < da):
+                atidaryti("piramide", i, bd)
+    return rez
 
 
 def main():
-    valandines = {}
-    for pora in POROS:
-        valandines[pora] = atsisiusti(pora, "1h", 1460 + 150)
-        print(pora, "1H:", len(valandines[pora]), flush=True)
-    bollinger_testas(valandines)
-    donchian_testas(rezimas(valandines["BTC_USDT"]))
+    d30 = {}
+    for pora in POROS + PAPILDOMOS:
+        try:
+            d30[pora] = atsisiusti(pora, "30m", 1460 + 150)
+        except Exception as e:
+            print(pora, "praleista:", type(e).__name__)
+            continue
+        print(pora, len(d30[pora]), flush=True)
+    for tf, minutes, dienos, n_ema in (("30m, 15 d.", 30, 15, 100), ("2H, 15 d.", 120, 15, 100),
+                                       ("2H, 10 d., EMA50", 120, 10, 50)):
+        dienu = {t // 86_400_000: c for t, o, h, l, c in d30["BTC_USDT"]}
+        btc, e = {}, None
+        for k, (diena, c) in enumerate(sorted(dienu.items())):
+            e = c if e is None else e + (c - e) * 2 / (n_ema + 1)
+            if k >= 100:
+                btc[diena + 1] = 1 if c > e else -1
+        para = 1440 // minutes
+        visos = {}
+        for pora, z30 in d30.items():
+            z = z30 if minutes == 30 else sujungti(z30, minutes, 30)
+            if len(z) > 500:
+                visos[pora] = poros_signalai(z, btc, dienos * para, para, rodikliai(z)[0])
+        for poru_vardas, sarasas in (("8 poros", POROS), ("14 porų", list(d30))):
+            for vardas, tipai in (("tik pramušimai", ["bazinis"]),
+                                  ("+ atšokimai", ["bazinis", "atsokimas"]),
+                                  ("+ piramidė", ["bazinis", "piramide"]),
+                                  ("tik atšokimai", ["atsokimas"]),
+                                  ("tik piramidės", ["piramide"])):
+                visi = [x for p in sarasas if p in visos for k in tipai for x in visos[p][k]]
+                ataskaita(f"{tf} | {poru_vardas} | {vardas}", visi, RIBOS, ["seni", "1p", "2p"])
 
 
 if __name__ == "__main__":
