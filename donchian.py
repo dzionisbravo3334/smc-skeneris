@@ -114,6 +114,15 @@ def f(x):
     return f"{x:.6g}"
 
 
+def pastaba(pora, z, btc):
+    """Kiek trūksta, kad kita 30 min. žvakė pramuštų 15 d. lygį."""
+    t, c = z[-1][0] + BAR, z[-1][4]
+    d = btc.get(z[-1][0] // 86_400_000, 0)
+    lygis = max(a[2] for a in z[-N:]) if d == 1 else min(a[3] for a in z[-N:])
+    return {"pora": pora, "laikas": t, "kryptis": d, "kaina": c, "lygis": lygis,
+            "truksta": round(max(0.0, d * (lygis - c) / c * 100), 2)}
+
+
 def main():
     pirmas = not os.path.exists(BUSENA)
     busena = {}
@@ -124,10 +133,16 @@ def main():
         siusti("✅ Donchian 30m skeneris įjungtas. Signalai ateis nuo šiol.")
         issaugoti(busena)
     btc = btc_rezimas()
+    bukle = []
     for pora in POROS:
         z, kaina = atsisiusti(pora, "30m", BAR, 4500)
         atr = atr10(z)
         laikai = {a[0]: i for i, a in enumerate(z)}
+        bukle.append(pastaba(pora, z, btc))
+        b = bukle[-1]
+        kr = {1: "LONG", -1: "SHORT", 0: "-"}[b["kryptis"]]
+        print(f"{pora:10} {kr:5} kaina {f(b['kaina'])} | lygis {f(b['lygis'])} | "
+              f"trūksta {b['truksta']:.2f} %", flush=True)
         # 1) atviri sandoriai: išėjimas ir stop atnaujinimas
         for raktas, s in list(busena.items()):
             if s["pora"] != pora or s["t"] not in laikai:
@@ -162,6 +177,10 @@ def main():
             busena[f"{pora}|{tipas}|{t}"] = {"pora": pora, "tipas": tipas, "d": d, "t": t,
                                              "pradinis": sl, "stop": sl}
             issaugoti(busena)
+    # keičiasi tik užsidarius naujai 30 min. žvakei arba pasikeitus sandoriams
+    with open("bukle.json", "w", encoding="utf-8") as fh:
+        json.dump({"laikas": max(x["laikas"] for x in bukle), "poros": bukle,
+                   "sandoriai": list(busena.values())}, fh, indent=1)
 
 
 if __name__ == "__main__":
