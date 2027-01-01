@@ -1,1 +1,18 @@
-{}
+{
+ "DOGE_USDT|Pramu\u0161imas|1798837200000": {
+  "pora": "DOGE_USDT",
+  "tipas": "Pramu\u0161imas",
+  "d": -1,
+  "t": 1798837200000,
+  "pradinis": 0.04557024932268931,
+  "stop": 0.04557024932268931
+ },
+ "LINK_USDT|Pramu\u0161imas|1798837200000": {
+  "pora": "LINK_USDT",
+  "tipas": "Pramu\u0161imas",
+  "d": -1,
+  "t": 1798837200000,
+  "pradinis": 7.45607221767237,
+  "stop": 7.45607221767237
+ }
+}
