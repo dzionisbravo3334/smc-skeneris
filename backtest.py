@@ -1,4 +1,4 @@
-"""Daugiau signalų: atšokimai, piramidavimas, daugiau porų. 30m ir 2H, 4 metai."""
+"""Keltnerio pramušimas (30m, EMA20 +/- 2.5 ATR) ir Donchian palyginimas, 4 metai."""
 import json
 import time
 import urllib.parse
@@ -154,88 +154,65 @@ def ataskaita(vardas, visi, ribos, pavadinimai):
     print(f"  {len(visi)} sand. ({sav:.1f}/sav.) | iš viso {suma:+.0f} R | nuosmukis {kritimas:.0f} R")
 
 
-PAPILDOMOS = [p + "_USDT" for p in "SUI LTC NEAR APT BCH DOT".split()]
 RIBOS = [DABAR - 4 * METAI, DABAR - 2 * METAI, DABAR - METAI]
 
 
-def poros_signalai(z, btc, n, para, atr):
-    """-> {tipas: [(uždarymo laikas, įėjimo laikas, R)]}. para = žvakių per parą."""
-    rez = {"bazinis": [], "atsokimas": [], "piramide": []}
-    laisva = {k: 0 for k in rez}
-    ema, lygis, kryptis = z[0][4], None, 0
-    trumpas = list(kanalas(z, 2 * para))
+def signalai(z, btc, atr):
+    """-> (Donchian + piramidė, Keltner) sandoriai: (uždarymo laikas, įėjimo laikas, R)"""
+    don, kel = [], []
+    ema = z[0][4]
+    virs = apac = None
+    baz = None  # (įėjimo i, pabaigos j, kryptis)
+    d_laisva = k_laisva = p_laisva = 0
+    pasiekta = False
+    trumpas = list(kanalas(z, 96))
 
-    def atidaryti(tipas, i, d):
+    def atidaryti(sarasas, i, d):
         j, r = sandoris(z, atr, i, d, 3, trail=3)
-        laisva[tipas] = j
-        rez[tipas].append((z[j][0], z[i][0], r))
+        sarasas.append((z[j][0], z[i][0], r))
         return j
 
-    bazinis = None  # (įėjimo i, pabaigos j, kryptis, ar pasiekė +1.5R)
-    pasiekta = False
-    for i, (v, a) in enumerate(kanalas(z, n)):
+    for i, (v, a) in enumerate(kanalas(z, 720)):
         t, o, h, l, c = z[i]
         ema += (c - ema) * 2 / 21
-        if bazinis and i <= bazinis[1]:
-            bi, _, bd = bazinis
-            geriausia = bd * ((h if bd == 1 else l) - z[bi][4])
-            pasiekta = pasiekta or (i > bi and geriausia >= 1.5 * 3 * atr[bi])
+        v_pr, a_pr = virs, apac
+        virs, apac = ema + 2.5 * atr[i], ema - 2.5 * atr[i]
+        if baz and baz[1] > i > baz[0]:
+            bi, _, bd = baz
+            pasiekta = pasiekta or bd * ((h if bd == 1 else l) - z[bi][4]) >= 4.5 * atr[bi]
         if v is None or i >= len(z) - 1 or t < RIBOS[0]:
             continue
         d = btc.get(t // 86_400_000, 0)
-        pramusimas = 1 if d == 1 and c > v else -1 if d == -1 and c < a else 0
-        if pramusimas and pramusimas != kryptis:
-            lygis, kryptis = (v if pramusimas == 1 else a), pramusimas
-        if kryptis and (d != kryptis or kryptis * (c - lygis) < 0):
-            kryptis = 0  # kaina grįžo į kanalą
-        if pramusimas and i >= laisva["bazinis"]:
-            bazinis, pasiekta = (i, atidaryti("bazinis", i, pramusimas), pramusimas), False
-            continue
-        # atšokimas nuo EMA20 jau patvirtintame trende
-        if (kryptis and not pramusimas and i >= laisva["atsokimas"]
-                and (l <= ema if kryptis == 1 else h >= ema)
-                and kryptis * (c - ema) > 0 and kryptis * (c - o) > 0):
-            atidaryti("atsokimas", i, kryptis)
-        # vienas papildymas, kai pirmas sandoris jau +1.5R
-        if bazinis and pasiekta and i < bazinis[1] and laisva["piramide"] <= bazinis[0]:
-            bd = bazinis[2]
+        pc = z[i - 1][4]
+        # Keltner: tik šviežias kirtimas
+        if i >= k_laisva and ((d == 1 and c > virs and pc <= v_pr) or
+                              (d == -1 and c < apac and pc >= a_pr)):
+            k_laisva = atidaryti(kel, i, d)
+        if i >= d_laisva and ((d == 1 and c > v) or (d == -1 and c < a)):
+            d_laisva = atidaryti(don, i, d)
+            baz, pasiekta = (i, d_laisva, d), False
+        elif baz and pasiekta and i < baz[1] and p_laisva <= baz[0]:
             dv, da = trumpas[i]
-            if (c > dv if bd == 1 else c < da):
-                atidaryti("piramide", i, bd)
-    return rez
+            if (c > dv) if baz[2] == 1 else (c < da):
+                p_laisva = atidaryti(don, i, baz[2])
+    return don, kel
 
 
 def main():
-    d30 = {}
-    for pora in POROS + PAPILDOMOS:
-        try:
-            d30[pora] = atsisiusti(pora, "30m", 1460 + 150)
-        except Exception as e:
-            print(pora, "praleista:", type(e).__name__)
-            continue
-        print(pora, len(d30[pora]), flush=True)
-    for tf, minutes, dienos, n_ema in (("30m, 15 d.", 30, 15, 100), ("2H, 15 d.", 120, 15, 100),
-                                       ("2H, 10 d., EMA50", 120, 10, 50)):
-        dienu = {t // 86_400_000: c for t, o, h, l, c in d30["BTC_USDT"]}
-        btc, e = {}, None
-        for k, (diena, c) in enumerate(sorted(dienu.items())):
-            e = c if e is None else e + (c - e) * 2 / (n_ema + 1)
-            if k >= 100:
-                btc[diena + 1] = 1 if c > e else -1
-        para = 1440 // minutes
-        visos = {}
-        for pora, z30 in d30.items():
-            z = z30 if minutes == 30 else sujungti(z30, minutes, 30)
-            if len(z) > 500:
-                visos[pora] = poros_signalai(z, btc, dienos * para, para, rodikliai(z)[0])
-        for poru_vardas, sarasas in (("8 poros", POROS), ("14 porų", list(d30))):
-            for vardas, tipai in (("tik pramušimai", ["bazinis"]),
-                                  ("+ atšokimai", ["bazinis", "atsokimas"]),
-                                  ("+ piramidė", ["bazinis", "piramide"]),
-                                  ("tik atšokimai", ["atsokimas"]),
-                                  ("tik piramidės", ["piramide"])):
-                visi = [x for p in sarasas if p in visos for k in tipai for x in visos[p][k]]
-                ataskaita(f"{tf} | {poru_vardas} | {vardas}", visi, RIBOS, ["seni", "1p", "2p"])
+    z30 = {}
+    for pora in POROS:
+        z30[pora] = atsisiusti(pora, "30m", 1460 + 150)
+        print(pora, len(z30[pora]), flush=True)
+    btc = rezimas(z30["BTC_USDT"])
+    don, kel = [], []
+    for pora, z in z30.items():
+        a, b = signalai(z, btc, rodikliai(z)[0])
+        don += a
+        kel += b
+    for vardas, visi in (("Keltner 30m", kel),
+                         ("Donchian + piramidė (dabartinis)", don),
+                         ("ABU KARTU", don + kel)):
+        ataskaita(vardas, list(visi), RIBOS, ["seni", "1p", "2p"])
 
 
 if __name__ == "__main__":
